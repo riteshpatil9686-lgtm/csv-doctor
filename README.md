@@ -54,7 +54,13 @@ correct interpretation.
 
 ## 4. Installation
 
-Clone the repository and install in a virtual environment:
+Install from PyPI:
+
+```console
+$ pip install csv-doctor-toolkit
+```
+
+Or clone the repository and install from source in a virtual environment:
 
 ```console
 $ git clone https://github.com/riteshpatil9686-lgtm/csv-doctor.git
