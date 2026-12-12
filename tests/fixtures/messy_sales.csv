@@ -1,0 +1,11 @@
+order id;Order Date;Customer;Region;Units;Unit Price;Discount;Total;Paid;Notes
+1001;2024-01-05;Acme Corp;North; 3 ;$1,200.00;10%;$3,240.00;Yes; first order
+1002;01/06/2024;Globex;South; 12;$45;0%;$540;TRUE;
+1003;Jan 7 2024;Initech;East;;$99.99;5%;$1,139.89;no;bulk deal
+1004;2024-01-08;Umbrella;West;7;$15.50;15%;$92.23;Yes; 
+1005;01/09/2024;Acme Corp;North; 3 ;$1,200.00;10%;$3,240.00;YES;first order
+;; ; ;;;;;
+1006;Jan 10 2024;Hooli;East;20;€25.00;0%;€500.00;N;
+;Region Extra;;;;
+1007;2024/01/11;Stark; West ;5;45;20%;180;0;late payment
+1008;01/12/2024;Wayne;North;abc;$12%;10%;n/a;Maybe;

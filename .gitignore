@@ -1,0 +1,25 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Packaging
+*.egg-info/
+build/
+dist/
+
+# Test and tooling caches
+.pytest_cache/
+
+# Files produced by running the examples
+examples/cleaned.csv
+examples/report.html
+*.clean.*
+report.html
+
+# OS noise
+.DS_Store
+Thumbs.db

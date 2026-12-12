@@ -1,0 +1,8 @@
+event id,event,date,time_stamp,notes
+1,Price change,01/02/2024,2024-01-02 09:15:00,early bird
+2,Launch,2024-02-01,2024-02-01 12:00:00,
+3,Retro,Jan 3 2024,2024-01-03 16:30:00,  action items  
+4,Audit,02/04/2024,2024-02-04 08:00:00,follow up
+5,Launch,2024-02-01,2024-02-01 12:00:00,
+6,Party,12/31/2024,2024-12-31 23:59:00,NYE
+7,Bad date,13/45/2024,not a date,typo

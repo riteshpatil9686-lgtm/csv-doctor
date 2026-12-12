@@ -1,0 +1,12 @@
+  customer id ,Customer Name,Email ,Signup Date,Active,Revenue, Region
+1,  Ana Maria Perez ,ana@example.com,01/15/2024,Yes,$1,200, North 
+2,José Alvarez ,jose@example.com,2024-02-01,TRUE,450.00,South
+3, Zoë François, zoe@example.com ,Jan 3 2024,1, 2,300.50 ,East
+123,Ana Maria Perez,ana@example.com,01/15/2024,Yes,$1,200,North
+
+5,Bob Smith,bob@example.com,03/04/2024,no,0,West
+6,,,,,,
+4,  Ana Maria Perez ,ana@example.com,01/15/2024,Yes,$1,200, North 
+7,Müller Hans ,hans@example.com,04/02/2024,N ,87.5,West
+8,Ana Maria Perez,ana@example.com,01/15/2024,YES,$1,200,North
+  customer id ,Customer Name,Email ,Signup Date,Active,Revenue, Region

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "csv-doctor"
+version = "0.1.0"
+description = "Diagnose and safely clean messy CSV/Excel files from your terminal."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "csv-doctor contributors" }]
+keywords = ["csv", "excel", "xlsx", "data-cleaning", "data-quality", "cli", "pandas"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+csv-doctor = "csv_doctor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/riteshpatil9686-lgtm/csv-doctor"
+Issues = "https://github.com/riteshpatil9686-lgtm/csv-doctor/issues"
+Source = "https://github.com/riteshpatil9686-lgtm/csv-doctor"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
