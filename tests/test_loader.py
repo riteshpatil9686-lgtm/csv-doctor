@@ -131,3 +131,66 @@ def test_excel_roundtrip(tmp_path):
 def test_make_unique_names():
     names = [" id ", "id", "", "Unnamed: 5", "Name"]
     assert make_unique_names(names) == ["id", "id_2", "column_3", "column_4", "Name"]
+
+
+def test_short_and_long_malformed_rows_preserve_positions(tmp_path):
+    path = tmp_path / "ragged.csv"
+    path.write_text(
+        "id,name,city\n001,Ana,Delhi\n002,Bob\n003,Cara,Pune,Extra1,Extra2\n",
+        encoding="utf-8",
+    )
+    loaded = load_file(path)
+    assert loaded.dataframe.shape == (3, 3)
+    assert loaded.dataframe.iloc[1].tolist() == ["002", "Bob", ""]
+    assert loaded.dataframe.iloc[2].tolist() == ["003", "Cara", "Pune"]
+    assert loaded.malformed_rows == [
+        (3, 3, 2, []),
+        (4, 3, 5, ["Extra1", "Extra2"]),
+    ]
+
+
+def test_quoted_commas_and_embedded_newlines(tmp_path):
+    path = tmp_path / "multiline.csv"
+    path.write_text(
+        'id,note,amount\n00045,"line1\nline2, with comma","₹1,25,000.50"\n00046,"ok",9999999999999999.99\n',
+        encoding="utf-8",
+    )
+    loaded = load_file(path)
+    assert loaded.malformed_rows == []
+    assert loaded.dataframe.shape == (2, 3)
+    assert loaded.dataframe.loc[0, "id"] == "00045"
+    assert "line1" in loaded.dataframe.loc[0, "note"]
+    assert "with comma" in loaded.dataframe.loc[0, "note"]
+    assert loaded.dataframe.loc[0, "amount"] == "₹1,25,000.50"
+    assert loaded.dataframe.loc[1, "amount"] == "9999999999999999.99"
+
+
+def test_utf8_bom_pipe_delimiter_empty_and_unquoted_currency(tmp_path):
+    bom_path = tmp_path / "bom_pipe.csv"
+    bom_path.write_bytes(b"\xef\xbb\xbfid|city|amount\n007||1250\n008|Delhi|\n")
+    loaded_bom = load_file(bom_path)
+    assert loaded_bom.delimiter == "|"
+    assert loaded_bom.raw_header == ["id", "city", "amount"]
+    assert loaded_bom.dataframe.iloc[0].tolist() == ["007", "", "1250"]
+    assert loaded_bom.dataframe.iloc[1].tolist() == ["008", "Delhi", ""]
+
+    unquoted_path = tmp_path / "unquoted.csv"
+    unquoted_path.write_text("id,name,amount,region\n1,Bob,$1,200,West\n2,Ana,₹1,200,East\n", encoding="utf-8")
+    loaded_uq = load_file(unquoted_path)
+    assert loaded_uq.malformed_rows == []
+    assert loaded_uq.dataframe.iloc[0].tolist() == ["1", "Bob", "$1,200", "West"]
+    assert loaded_uq.dataframe.iloc[1].tolist() == ["2", "Ana", "₹1,200", "East"]
+
+
+def test_streaming_encoding_handles_multibyte_boundary(tmp_path):
+    # Place a 3-byte UTF-8 character ('₹') spanning the 1 MiB chunk boundary.
+    path = tmp_path / "chunk_boundary.csv"
+    row = b"123456789\n"
+    header = b"col\n"
+    repeats = (1024 * 1024 - len(header) - 1) // len(row)
+    pad_len = (1024 * 1024 - len(header) - 1) - repeats * len(row)
+    prefix = header + (row * repeats) + (b"a" * pad_len)
+    path.write_bytes(prefix + "₹100\n".encode("utf-8"))
+    loaded = load_file(path)
+    assert loaded.encoding == "utf-8"
+    assert loaded.dataframe.iloc[-1, 0].endswith("₹100")

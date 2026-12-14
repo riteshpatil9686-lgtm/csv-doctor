@@ -126,3 +126,103 @@ def test_version_exits_zero(capsys):
     captured = capsys.readouterr()
     assert code == EXIT_OK
     assert "csv-doctor" in captured.out
+
+
+def test_unicode_output_preserved_when_stream_supports_utf8(tmp_path, capsys):
+    path = tmp_path / "unicode_cities.csv"
+    path.write_text(
+        'city,amount\n"  Zürich ","₹1,200"\n" 東京 ","€500"\n" नमस्ते ","£250"\n',
+        encoding="utf-8",
+    )
+    code = main([str(path)])
+    out = capsys.readouterr().out
+    assert code == EXIT_FINDINGS
+    for token in ("₹", "€", "£", "Zürich", "東京", "नमस्ते"):
+        assert token in out
+
+
+def test_cp1252_console_encoding_falls_back_safely(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    path = tmp_path / "unicode_cp1252.csv"
+    path.write_text(
+        'city,amount\n"  Zürich ","₹1,200"\n" 東京 ","€500"\n" नमस्ते ","£250"\n',
+        encoding="utf-8",
+    )
+    raw_out = io.BytesIO()
+    raw_err = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict"))
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict"))
+
+    code = main([str(path)])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    out = raw_out.getvalue().decode("cp1252")
+    assert code == EXIT_FINDINGS
+    assert raw_err.getvalue() == b""
+    assert "Zürich" in out
+    assert "£" in out
+    assert "\\u20b9" in out  # ₹ preserved as lossless escape fallback
+    assert "\\u6771\\u4eac" in out  # 東京 preserved as lossless escape fallback
+
+
+def test_output_redirected_to_file_under_cp1252(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    path = tmp_path / "redirect.csv"
+    path.write_text('city,amount\n"  Zürich ","₹1,200"\n"東京","€500"\n"नमस्ते","£250"\n', encoding="utf-8")
+    out_file = tmp_path / "redirected.txt"
+    env = dict(os.environ, PYTHONIOENCODING="cp1252")
+    with out_file.open("w", encoding="cp1252") as handle:
+        res = subprocess.run(
+            [sys.executable, "-m", "csv_doctor", str(path)],
+            stdout=handle,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    assert res.returncode == EXIT_FINDINGS
+    assert res.stderr == b""
+    text = out_file.read_text(encoding="cp1252")
+    assert "Columns" in text
+    assert "Issues (" in text
+
+
+def test_unicode_error_message_under_cp1252(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    missing = tmp_path / "missing_₹_東京_नमस्ते.csv"
+    raw_err = io.BytesIO()
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict"))
+
+    code = main([str(missing)])
+    sys.stderr.flush()
+    err = raw_err.getvalue().decode("cp1252")
+    assert code == EXIT_ERROR
+    assert "error: File not found:" in err
+    assert "\\u20b9" in err
+
+
+def test_large_profiling_output_under_cp1252(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    path = tmp_path / "large_unicode.csv"
+    rows = ['city,amount\n'] + ['"  Zürich ","₹1,200"\n' for _ in range(5000)]
+    path.write_text("".join(rows), encoding="utf-8")
+
+    raw_out = io.BytesIO()
+    raw_err = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict"))
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict"))
+
+    code = main([str(path)])
+    sys.stdout.flush()
+    out = raw_out.getvalue().decode("cp1252")
+    assert code == EXIT_FINDINGS
+    assert raw_err.getvalue() == b""
+    assert "Shape:     5000 data rows x 2 columns" in out
+    assert "\\u20b91,200" in out

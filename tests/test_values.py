@@ -5,6 +5,7 @@ from datetime import date
 from csv_doctor.values import (
     boolean_value,
     date_reject_reason,
+    infer_hyphen_date_order,
     is_null,
     parse_number,
     parse_text_date,
@@ -96,3 +97,22 @@ def test_date_reject_reason_silent_for_valid_and_non_dates():
 def test_convention_is_not_widened_by_the_explanation():
     # we explain the rejection; we do not retry mm/dd/yyyy
     assert parse_text_date("01/15/2024") is None
+
+
+def test_standalone_hyphen_dates_stay_conservative():
+    # Standalone parse_text_date preserves existing behavior without column evidence.
+    assert parse_text_date("10-05-2022") is None
+    assert parse_text_date("27-01-2021") is None
+    assert date_reject_reason("10-05-2022") is None
+
+
+def test_infer_hyphen_date_order_and_validation():
+    assert infer_hyphen_date_order(["27-01-2021", "10-05-2022"]) == "dmy"
+    assert infer_hyphen_date_order(["01-15-2024", "10-05-2022"]) == "mdy"
+    assert infer_hyphen_date_order(["10-05-2022", "02-07-2021"]) == "unknown"
+    assert infer_hyphen_date_order(["27-01-2021", "01-15-2024"]) == "conflict"
+
+    assert parse_text_date("10-05-2022", hyphen_order="dmy") == (date(2022, 5, 10), "dmy-hyphen")
+    assert parse_text_date("10-05-2022", hyphen_order="mdy") == (date(2022, 10, 5), "mdy-hyphen")
+    assert parse_text_date("31-02-2024", hyphen_order="dmy") is None
+    assert "Day 31" in (date_reject_reason("31-02-2024", hyphen_order="dmy") or "")

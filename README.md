@@ -39,18 +39,20 @@ correct interpretation.
 
 ## 2. Features
 
-- Detects the delimiter and text encoding automatically, for CSV, TSV, XLSX and XLS.
+- Detects delimiter and text encoding automatically for CSV and TSV, reads Excel `.xlsx` (and can read legacy `.xls` with optional packages).
 - Profiles every column: detected type, missing count, and how many distinct types are mixed in it.
-- Reports issues with example offending values, sorted by severity (WARNING, then INFO).
-- Splits rows with extra fields on thousands separators (`$1,200`), repairing the row instead of dropping it.
+- Normalizes locale-aware numbers and currencies (`USD`/`$`/`US$`, `INR`/`₹`, `EUR`/`€`, `GBP`/`£`, `JPY`/`¥`, `CHF`, `CAD`/`C$`, `AUD`/`A$`, Indian `1,25,000.50`, European `1.250,50` / `1 250,50`, Swiss `1'250.50`, negative signs, and accounting parentheses) using column-level evidence or `--locale`.
+- Reports issues with example offending values, sorted by severity (WARNING, then INFO), and flags mixed currencies or ambiguous date/number formats rather than guessing.
+- Splits rows with extra fields on thousands separators (`$1,200`, `₹1,200`), repairing the row instead of dropping it.
 - `--fix` applies a documented, conservative set of repairs and writes a new file; it never edits in place.
 - `--report` writes a single self-contained HTML file (inline CSS, no external assets or links).
-- Fails with a one-line `error: ...` message and a non-zero exit code, never a traceback.
+- Handles non-UTF-8 consoles (such as Windows `cp1252`) safely via lossless `\uXXXX` fallback and fails with a one-line `error: ...` message, never a traceback.
 
 ## 3. Requirements
 
 - Python 3.10 or newer
-- `pandas>=2.0` and `openpyxl>=3.1` (installed automatically)
+- `pandas>=2.0` and `openpyxl>=3.1` (installed automatically for CSV, TSV, and `.xlsx`)
+- Optional for reading legacy `.xls` spreadsheets: `xlrd>=2.0.1` (`pip install "csv-doctor-toolkit[excel-legacy]"`). Native `.xls` writing is not supported (`pandas>=2.0` removed `xlwt`); `--fix` writes `<name>.clean.xlsx` by default for `.xls` inputs, and explicit `-o <name>.xls` outputs are rejected with an error recommending `.xlsx` or `.csv`.
 
 ## 4. Installation
 
@@ -80,7 +82,7 @@ Verify the install:
 
 ```console
 $ csv-doctor --version
-csv-doctor 0.1.0
+csv-doctor 0.1.1
 ```
 
 ## 5. Quick start
@@ -107,7 +109,8 @@ looking at (see [Exit codes](#10-exit-codes)).
 $ csv-doctor --help
 usage: csv-doctor [-h] [--fix] [-o PATH] [--report PATH]
                   [--delimiter DELIMITER] [--encoding ENCODING] [--no-header]
-                  [--snake-headers] [--keep-duplicates] [--version]
+                  [--snake-headers] [--keep-duplicates] [--locale LOCALE]
+                  [--version]
                   path
 
 Profile a messy CSV, TSV or Excel file, and optionally fix the safe problems.
@@ -127,19 +130,22 @@ options:
   --no-header           treat the first row as data
   --snake-headers       rename headers to snake_case when fixing
   --keep-duplicates     do not drop duplicate rows when fixing
+  --locale LOCALE       number locale to use instead of auto-detecting (e.g.
+                        en_US, en_IN, de_DE, fr_FR, de_CH)
   --version             show program's version number and exit
 ```
 
 | Flag | Effect |
 | --- | --- |
 | `--fix` | Apply the safe fixes from section 8 and write a cleaned file. Without it, csv-doctor only reads. |
-| `-o`, `--output` | Output path. Defaults to `<stem>.clean<suffix>` beside the input. |
+| `-o`, `--output` | Output path (`.csv`, `.tsv`, or `.xlsx`). Defaults to `<stem>.clean<suffix>` beside the input (or `<stem>.clean.xlsx` when the input is `.xls`); explicit `.xls` output paths fail with an error. |
 | `--report` | Write a self-contained HTML report. Works with or without `--fix`. |
 | `--delimiter` | Override detection, for example `--delimiter ';'`. |
 | `--encoding` | Override detection, for example `--encoding cp1252`. |
-| `--no-header` | Treat row 1 as data; columns become `column_1`, `column_2`, ... |
+| `--no-header` | Treat row 1 as data (including row 1 of Sheet 1 in Excel); columns become `column_1`, `column_2`, ... |
 | `--snake-headers` | With `--fix`, also rename headers to snake_case. |
 | `--keep-duplicates` | With `--fix`, keep exact duplicate rows instead of dropping them. |
+| `--locale` | Number locale override (`auto`, `en_us`, `en_in`, `en_gb`, `de_ch`, `de_de`, `fr_fr`, `es_es`, `nl_nl`). |
 
 ## 7. Example output
 
@@ -257,8 +263,8 @@ single correct result, so nothing is guessed:
 | --- | --- |
 | Trim whitespace from headers | `'  customer id '` becomes `'customer id'` |
 | Trim whitespace from cell values | `'  Ana Maria Perez '` becomes `Ana Maria Perez` |
-| Convert formatted numbers to numbers | `$1,200` becomes `1200`, `450.00` becomes `450.0` |
-| Convert numeric text to numbers | `' 2'` becomes `2` |
+| Convert formatted numbers and currencies | `$1,200` → `1200`, `₹1,25,000.50` → `125000.5`, `€1.250,50` → `1250.5`, `(CHF 1'250.50)` → `-1250.5` |
+| Convert numeric text to numbers | `' 2'` becomes `2` (high-precision `>15`-digit values keep exact `Decimal`/text precision) |
 | Convert percent text to a fraction | `12%` becomes `0.12` |
 | Normalize booleans to `True`/`False` | `Yes`, `no`, `Y`, `N`, `1`, `0` |
 | Convert dates to ISO `YYYY-MM-DD` | `Jan 3 2024` becomes `2024-01-03` |
@@ -308,11 +314,12 @@ customer id,Customer Name,Email,Signup Date,Active,Revenue,Region
 
 - **Read-only by default.** Without `--fix`, no file is written except with `--report`.
 - **Never edits in place.** The output always goes to a new path.
-- **Fixes are unambiguous only.** Whitespace, formatting and type conversions with one reading. No imputation, no fuzzy matching, no "best guess" dates.
-- **Ambiguous stays flagged.** A value that does not parse is reported and left as-is.
-- **Slash dates mean dd/mm/yyyy.** `03/04/2024` is 3 April 2024. `01/15/2024` has no valid day-first reading, so it is not converted and remains a string. Use ISO `YYYY-MM-DD` or month names for anything you want detected unambiguously.
+- **Fixes are unambiguous only.** Whitespace, formatting and type conversions with one reading. No imputation, no fuzzy matching, no "best guess" dates or separators.
+- **Ambiguous stays flagged.** A value that does not parse (such as `1.250` without locale/column evidence, conflicting separator conventions, or ambiguous hyphenated dates without column evidence) is reported and left as-is.
+- **Dates and datetimes.** Slash dates mean `dd/mm/yyyy` (`03/04/2024` is 3 April 2024; `01/15/2024` has no valid day-first reading and stays a string). Hyphenated `NN-NN-YYYY` dates are inferred from unambiguous column-level `>12` evidence (`DD-MM-YYYY` or `MM-DD-YYYY`) and left untouched when ambiguous or conflicting. Non-midnight datetimes (e.g. `2024-05-03 14:30:15`) are preserved intact and never truncated to date-only.
 - **Duplicates mean exact duplicates.** Rows that differ in any field, including an ID, are not duplicates.
-- **ID-like columns are never turned into numbers.** Columns whose header matches id, ids, code, zip, postcode, phone, fax, account or sku keep their text so leading zeros survive.
+- **ID-like columns and leading zeros survive.** Columns whose header matches `id`, `ids`, `code`, `zip`, `postcode`, `phone`, `fax`, `account`, `sku`, `number`, `no`, `num`, `ref`, `ssn`, `tin`, `ein`, `pin`, `iban`, `passport`, or `serial`—as well as digit-only strings with leading zeros (`00045`) in any column—keep their exact text.
+- **High-precision decimals and Excel `.xlsx`/`.xls` limitations.** Values exceeding IEEE 754 `float64` precision (`>15` significant digits) are preserved using `Decimal` in CSV output and stored as exact text strings in `.xlsx` output so Excel does not round them. Excel loading reads Sheet 1 only (emitting a warning and `skipped` notice when additional sheets exist), treats row 1 of Sheet 1 as headers unless `--no-header` is passed, reads text cells without numeric coercion (`dtype=str`), preserves literal `N/A`/`NA`/`null`/`None` text separately from blank cells, reads cached formula values only, and does not preserve formulas, cell formatting, merged cells, or original worksheet names on `--fix`. Legacy `.xls` files are supported for reading only (via `xlrd>=2.0.1`); `--fix` defaults to `<stem>.clean.xlsx` for `.xls` inputs and rejects explicit `-o <name>.xls` paths.
 
 ## 10. Exit codes
 
@@ -359,7 +366,7 @@ calls, so the API and `--fix` cannot disagree.
 ```console
 $ pip install -e ".[dev]"
 $ python -m pytest tests/ -q
-89 passed in 1.26s
+213 passed
 ```
 
 Layout:
@@ -368,15 +375,22 @@ Layout:
 src/csv_doctor/
   __init__.py    version
   __main__.py    python -m csv_doctor
-  cli.py         argument parsing, exit codes, file writing
-  loader.py      detection, row repair, encoding fallback
-  values.py      value parsing: numbers, booleans, dates
-  profiler.py    per-column types and issue detection
+  cli.py         argument parsing, exit codes, safe console output, file writing
+  loader.py      detection, streaming CSV scan, Excel loading, row repair
+  values.py      value parsing: currencies, locales, booleans, dates, Decimal precision
+  profiler.py    per-column types, column inference, and issue detection
   fixer.py       the safe repairs
   report.py      terminal and HTML rendering
   errors.py      the CsvDoctorError hierarchy
 tests/
-  fixtures/      messy_customers.csv, messy_sales.csv, messy_dates.csv
+  fixtures/                messy_customers.csv, messy_sales.csv, messy_dates.csv
+  test_cli.py              CLI flags, error codes, Unicode/cp1252 output
+  test_currency_locale.py  currencies, locales, ambiguity, Decimal precision
+  test_fixer.py            safe repairs, ID protection, hyphenated dates
+  test_loader.py           encoding, delimiters, ragged/short rows, chunk boundaries
+  test_profiler.py         type inference, issues, malformed rows
+  test_values.py           cell-level recognizers and date conventions
+  test_xlsx.py             XLSX loading, headers, --no-header, dates, multi-sheet, precision
 examples/
   messy_customers.csv
   README_DEMO.md

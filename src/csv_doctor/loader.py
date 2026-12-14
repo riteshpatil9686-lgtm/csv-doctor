@@ -8,10 +8,12 @@ here, because the profiler needs to see and report them.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -35,11 +37,12 @@ class LoadedFile:
     delimiter: str | None  # None for Excel input
     header: list[str]  # column names, after making them unique
     raw_header: list[str]  # column names exactly as written in the file
-    has_real_header: bool  # False for Excel input or --no-header
+    has_real_header: bool  # False only when --no-header is used
     # Rows whose field count differs from the header: (line_number, expected,
     # actual, overflow). Line numbers are 1-based file lines, so the header is
     # line 1. Values are never moved between columns to hide these.
     malformed_rows: list[tuple[int, int, int, list[str]]] = field(default_factory=list)
+    sheet_names: list[str] = field(default_factory=list)
 
 
 def load_file(path: str | Path, delimiter: str | None = None, encoding: str | None = None) -> LoadedFile:
@@ -82,6 +85,29 @@ def detect_encoding(data: bytes) -> str:
     return "latin-1"
 
 
+def _detect_encoding_from_file(file_path: Path) -> str:
+    """Stream-detect file encoding without loading the entire file into RAM."""
+    with file_path.open("rb") as handle:
+        head = handle.read(4096)
+    is_utf16 = _looks_like_utf16(head)
+    for candidate in ENCODING_CANDIDATES:
+        if candidate == "utf-16" and not is_utf16:
+            continue
+        decoder = codecs.getincrementaldecoder(candidate)("strict")
+        try:
+            with file_path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        decoder.decode(b"", final=True)
+                        break
+                    decoder.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            continue
+        return candidate
+    return "latin-1"
+
+
 def _looks_like_utf16(data: bytes) -> bool:
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return True
@@ -90,7 +116,30 @@ def _looks_like_utf16(data: bytes) -> bool:
 
 def detect_delimiter(text: str, default: str = ",") -> str:
     """Guess the column delimiter using Python's csv.Sniffer, with a fallback."""
-    lines = [line for line in text.splitlines()[:100] if line.strip()]
+    lines: list[str] = []
+    for line in io.StringIO(text):
+        if line.strip():
+            lines.append(line.rstrip("\r\n"))
+            if len(lines) >= 100:
+                break
+    if not lines:
+        return default
+    sample = "\n".join(lines)
+    try:
+        return csv.Sniffer().sniff(sample, delimiters="".join(DELIMITER_CANDIDATES)).delimiter
+    except csv.Error:
+        return _counted_delimiter(sample, default)
+
+
+def _detect_delimiter_from_file(file_path: Path, encoding: str, default: str = ",") -> str:
+    """Guess the column delimiter by reading only the first 100 non-empty lines."""
+    lines: list[str] = []
+    with file_path.open("r", encoding=encoding, newline="") as handle:
+        for line in handle:
+            if line.strip():
+                lines.append(line.rstrip("\r\n"))
+                if len(lines) >= 100:
+                    break
     if not lines:
         return default
     sample = "\n".join(lines)
@@ -138,29 +187,112 @@ def make_unique_names(names: list[str]) -> list[str]:
     return unique
 
 
+def _scan_csv_structure(
+    file_path: Path,
+    encoding: str,
+    delimiter: str,
+) -> tuple[int, int, bool, list[tuple[int, int, int, list[str]]]]:
+    """Stream logical CSV records once via csv.reader without retaining rows."""
+    expected: int | None = None
+    widest = 1
+    has_overflow = False
+    malformed: list[tuple[int, int, int, list[str]]] = []
+
+    with file_path.open("r", encoding=encoding, newline="") as handle:
+        reader = csv.reader(handle, delimiter=delimiter)
+        prev_line = 0
+        for fields in reader:
+            start_line = prev_line + 1
+            prev_line = reader.line_num
+            if not fields or not any(cell.strip() for cell in fields):
+                continue
+            count = len(fields)
+            if expected is None:
+                expected = count
+                widest = count
+                continue
+            if count > widest:
+                widest = count
+            if count > expected:
+                has_overflow = True
+                if _repairs_overflow(fields[:expected], fields[expected:]):
+                    continue
+                malformed.append((start_line, expected, count, fields[expected:]))
+            elif count < expected:
+                malformed.append((start_line, expected, count, []))
+
+    return (expected or 0), widest, has_overflow, malformed
+
+
+def _load_text_python_fallback(
+    file_path: Path,
+    encoding: str,
+    delimiter: str,
+    width: int,
+    widest: int,
+) -> pd.DataFrame:
+    """Fallback parser using pandas Python engine and ragged-row repair."""
+    raw = pd.read_csv(
+        file_path,
+        sep=delimiter,
+        encoding=encoding,
+        dtype=str,
+        keep_default_na=False,
+        header=None,
+        names=range(widest + 20),
+        engine="python",
+        on_bad_lines="warn",
+    )
+    if raw.empty:
+        return raw
+    raw = _merge_ragged_rows(raw, "", delimiter, expected=width)
+    return raw.iloc[:, :width]
+
+
 def _load_text(file_path: Path, delimiter: str | None, encoding: str | None) -> LoadedFile:
-    data = file_path.read_bytes()
-    chosen_encoding = encoding or detect_encoding(data)
+    chosen_encoding = encoding or _detect_encoding_from_file(file_path)
     try:
-        text = data.decode(chosen_encoding)
-    except (UnicodeDecodeError, LookupError) as error:
+        chosen_delimiter = delimiter or _detect_delimiter_from_file(file_path, chosen_encoding)
+        width, widest, has_overflow, malformed = _scan_csv_structure(
+            file_path, chosen_encoding, chosen_delimiter
+        )
+    except (UnicodeDecodeError, UnicodeError, LookupError) as error:
         raise CsvDoctorError(
             f"Could not read {file_path.name} as {chosen_encoding}: {error}\n"
             "Try another encoding explicitly, for example: --encoding cp1252"
         ) from None
+    except csv.Error as error:
+        raise CsvDoctorError(
+            f"Could not parse {file_path.name} as CSV (delimiter '{chosen_delimiter}'):\n{error}\n"
+            "Try a different delimiter, for example: --delimiter ';'"
+        ) from None
 
-    chosen_delimiter = delimiter or detect_delimiter(text)
+    if width == 0:
+        raise CsvDoctorError(f"No data found in {file_path.name} (it only contains blank lines).")
+
     try:
-        raw = pd.read_csv(
-            io.StringIO(text),
-            sep=chosen_delimiter,
-            dtype=str,
-            keep_default_na=False,
-            header=None,
-            names=range(_extra_field_limit(text, chosen_delimiter)),
-            engine="python",
-            on_bad_lines="warn",
-        )
+        if not has_overflow:
+            try:
+                raw = pd.read_csv(
+                    file_path,
+                    sep=chosen_delimiter,
+                    encoding=chosen_encoding,
+                    dtype=str,
+                    keep_default_na=False,
+                    na_filter=False,
+                    header=None,
+                    names=range(width),
+                    engine="c",
+                )
+            except (pd.errors.ParserError, UnicodeError, ValueError):
+                raw = _load_text_python_fallback(file_path, chosen_encoding, chosen_delimiter, width, widest)
+        else:
+            raw = _load_text_python_fallback(file_path, chosen_encoding, chosen_delimiter, width, widest)
+    except (UnicodeDecodeError, UnicodeError, LookupError) as error:
+        raise CsvDoctorError(
+            f"Could not read {file_path.name} as {chosen_encoding}: {error}\n"
+            "Try another encoding explicitly, for example: --encoding cp1252"
+        ) from None
     except (pd.errors.ParserError, csv.Error) as error:
         raise CsvDoctorError(
             f"Could not parse {file_path.name} as CSV (delimiter '{chosen_delimiter}'):\n{error}\n"
@@ -170,14 +302,10 @@ def _load_text(file_path: Path, delimiter: str | None, encoding: str | None) -> 
     if raw.empty:
         raise CsvDoctorError(f"No data found in {file_path.name} (it only contains blank lines).")
 
-    raw = _merge_ragged_rows(raw, text, chosen_delimiter)
-    width = _field_count(text, chosen_delimiter)
-    malformed = _malformed_rows(text, chosen_delimiter, width)
-    raw = raw.iloc[:, :width]
     raw_header = [_cell_text(value) for value in raw.iloc[0].tolist()]
-    frame = raw.iloc[1:].copy()
+    frame = raw.iloc[1:].reset_index(drop=True)
+    del raw
     frame.columns = make_unique_names(raw_header)
-    frame = frame.reset_index(drop=True)
 
     return LoadedFile(
         path=file_path,
@@ -194,7 +322,9 @@ def _load_text(file_path: Path, delimiter: str | None, encoding: str | None) -> 
 
 def _load_excel(file_path: Path, encoding: str | None) -> LoadedFile:
     try:
-        raw = pd.read_excel(file_path, sheet_name=0, header=None)
+        with pd.ExcelFile(file_path) as xls:
+            sheet_names = [str(name) for name in xls.sheet_names]
+            raw = pd.read_excel(xls, sheet_name=0, header=None, dtype=str, keep_default_na=False)
     except ImportError as error:
         raise CsvDoctorError(
             f"Reading {file_path.suffix} files needs an extra package:\n{error}"
@@ -205,11 +335,11 @@ def _load_excel(file_path: Path, encoding: str | None) -> LoadedFile:
     if raw.empty:
         raise CsvDoctorError(f"No data found in {file_path.name} (the first sheet is empty).")
 
-    raw_header = [_cell_text(value) for value in raw.iloc[0].tolist()]
+    raw_header = [_excel_cell_text(value) for value in raw.iloc[0].tolist()]
     frame = raw.iloc[1:].copy()
     frame.columns = make_unique_names(raw_header)
     frame = frame.reset_index(drop=True)
-    frame = frame.map(_cell_text)
+    frame = frame.map(_excel_cell_text)
 
     return LoadedFile(
         path=file_path,
@@ -219,7 +349,8 @@ def _load_excel(file_path: Path, encoding: str | None) -> LoadedFile:
         delimiter=None,
         header=list(frame.columns),
         raw_header=raw_header,
-        has_real_header=False,
+        has_real_header=True,
+        sheet_names=sheet_names,
     )
 
 
@@ -261,7 +392,12 @@ def _repairs_overflow(row: list[str], overflow: list[str]) -> bool:
     return len(_repair_row(row, overflow)) == len(row)
 
 
-def _merge_ragged_rows(raw: pd.DataFrame, text: str, delimiter: str) -> pd.DataFrame:
+def _merge_ragged_rows(
+    raw: pd.DataFrame,
+    text: str,
+    delimiter: str,
+    expected: int | None = None,
+) -> pd.DataFrame:
     """Put unquoted thousands separators back where they belong.
 
     In ``1,Bob,$1,200,West`` the comma inside 1,200 makes pandas see one
@@ -270,7 +406,8 @@ def _merge_ragged_rows(raw: pd.DataFrame, text: str, delimiter: str) -> pd.DataF
     """
     if raw.empty:
         return raw
-    expected = _field_count(text, delimiter)
+    if expected is None:
+        expected = _field_count(text, delimiter)
     rows: list[list[str]] = []
     for values in raw.astype(object).where(raw.notna(), "").astype(str).values.tolist():
         row = list(values[:expected])
@@ -285,7 +422,10 @@ def _merge_ragged_rows(raw: pd.DataFrame, text: str, delimiter: str) -> pd.DataF
 # A field that starts a currency amount: "$1", "USD 12", "€3". Only these
 # can be the left half of a comma-formatted number; a bare "3" or "12" is
 # just an integer, so joining "3" with the next field would be a guess.
-NUMBER_PREFIX_RE = re.compile(r"^(?:[+-]?(?:[$€£¥₹]|USD|EUR|GBP)\s*\d[\d.]*)$")
+NUMBER_PREFIX_RE = re.compile(
+    r"^(?:[+-]?\(?(?:US\$|CA\$|AU\$|C\$|A\$|[$€£¥₹]|USD|INR|EUR|GBP|JPY|CHF|CAD|AUD)\s*[+-]?\d[\d.]*)$",
+    re.IGNORECASE,
+)
 
 
 THOUSANDS_GROUP_RE = re.compile(r"^\d{3}(?:\.\d+)?$")
@@ -319,12 +459,26 @@ def _repair_row(row: list[str], overflow: list[str], slot: int | None = None) ->
     return repaired
 
 
+_MIDNIGHT_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T]00:00:00(?:\.0+)?$")
+
+
+def _excel_cell_text(value: object) -> str:
+    """Turn an Excel cell into text, normalizing midnight dates while keeping times."""
+    text = _cell_text(value)
+    match = _MIDNIGHT_ISO_RE.match(text)
+    return match.group(1) if match else text
+
+
 def _cell_text(value: object) -> str:
-    """Turn an Excel cell into text, keeping dates as ISO strings."""
+    """Turn an Excel cell into text, preserving non-midnight datetimes intact."""
     if value is None or (isinstance(value, float) and value != value):
         return ""
-    if isinstance(value, pd.Timestamp):
-        return value.date().isoformat()
+    if isinstance(value, (pd.Timestamp, datetime)):
+        if value.hour == 0 and value.minute == 0 and value.second == 0 and value.microsecond == 0:
+            return value.date().isoformat()
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)

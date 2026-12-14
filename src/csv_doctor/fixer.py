@@ -28,7 +28,11 @@ from .profiler import Profile
 
 SNAKE_HEADER_RE = re.compile(r"[^a-z0-9]+")
 # Columns that look like an identifier must keep leading zeros ("007" is not 7).
-ID_HEADER_RE = re.compile(r"(^|[^a-z0-9])(id|ids|code|zip|postcode|phone|fax|account|sku)(?![a-z])", re.IGNORECASE)
+ID_HEADER_RE = re.compile(
+    r"(^|[^a-z0-9])(id|ids|code|zip|postcode|phone|fax|account|sku|number|no|num|ref|ssn|tin|ein|pin|iban|passport|serial)(?![a-z])",
+    re.IGNORECASE,
+)
+LEADING_ZERO_RE = re.compile(r"^[+-]?0\d+$")
 
 
 @dataclass
@@ -85,11 +89,17 @@ def apply_fixes(
     raw_header: list[str],
     snake_headers: bool = False,
     keep_duplicates: bool = False,
+    locale: str = "auto",
 ) -> FixLog:
     """Run every safe fix once, in a predictable order."""
     log = FixLog(entries=[], dataframe=frame.copy(), skipped=[])
     log.dataframe.columns = list(frame.columns)
 
+    if profile.extra_sheets:
+        shown = ", ".join(repr(s) for s in profile.extra_sheets[:5])
+        log.skipped.append(
+            f"{len(profile.extra_sheets)} additional worksheet(s) ignored ({shown}); only the first sheet was cleaned"
+        )
     _fix_headers(log, raw_header, snake_headers)
     _fix_whitespace(log)
     _remove_empty_columns(log, profile.empty_columns)
@@ -99,7 +109,7 @@ def apply_fixes(
             log.skipped.append(f"{profile.duplicate_rows} duplicate row(s) kept (--keep-duplicates)")
     else:
         _remove_duplicates(log)
-    _fix_column_values(log)
+    _fix_column_values(log, locale=locale)
     return log
 
 
@@ -148,25 +158,33 @@ def _remove_duplicates(log: FixLog) -> None:
     log.add("removed duplicate rows", int(mask.sum()))
 
 
-def _fix_column_values(log: FixLog) -> None:
+def _fix_column_values(log: FixLog, locale: str = "auto") -> None:
     for name in log.dataframe.columns:
         series = log.dataframe[name].map(lambda value: value.strip() if isinstance(value, str) else value)
         keep_as_text = bool(ID_HEADER_RE.search(name))
         series = _convert_dates(log, name, series)
         series = _convert_booleans(log, name, series)
-        series = _convert_numbers(log, name, series, keep_as_text)
+        series = _convert_numbers(log, name, series, keep_as_text, locale=locale)
         log.dataframe[name] = series
 
 
 def _convert_dates(log: FixLog, name: str, series: pd.Series) -> pd.Series:
+    raw_values = series.tolist()
+    hyphen_order = values.infer_hyphen_date_order(raw_values)
     converted = 0
     examples: list[str] = []
+    date_cache: dict[str, str | None] = {}
 
     def convert(value: Any) -> Any:
         nonlocal converted
         if values.is_null(value) or not isinstance(value, str):
             return value
-        iso = values.to_iso_date(value)
+        if value in date_cache:
+            iso = date_cache[value]
+        else:
+            iso = values.to_iso_date(value, hyphen_order=hyphen_order)
+            if len(date_cache) < values.MAX_COLUMN_CACHE:
+                date_cache[value] = iso
         if iso is None or iso == value:
             return value
         converted += 1
@@ -179,29 +197,41 @@ def _convert_dates(log: FixLog, name: str, series: pd.Series) -> pd.Series:
     return result
 
 
-def _convert_numbers(log: FixLog, name: str, series: pd.Series, keep_as_text: bool) -> pd.Series:
+def _convert_numbers(
+    log: FixLog,
+    name: str,
+    series: pd.Series,
+    keep_as_text: bool,
+    locale: str = "auto",
+) -> pd.Series:
     if keep_as_text:
         return series
+    convention = values.infer_column_number_convention(series.tolist(), locale=locale)
     formatted_count = 0
     plain_count = 0
+    ambiguous_count = 0
     examples: list[str] = []
 
     def convert(value: Any) -> Any:
-        nonlocal formatted_count, plain_count
+        nonlocal formatted_count, plain_count, ambiguous_count
         if values.is_null(value) or not isinstance(value, str):
             return value
-        number = values.parse_number(value)
-        if number is None:
+        if LEADING_ZERO_RE.match(value.strip()):
             return value
+        analysis = values.analyze_number(value, convention=convention, locale=locale)
+        if analysis.status == "ambiguous":
+            ambiguous_count += 1
+            return value
+        if analysis.status != "parsed" or analysis.number is None:
+            return value
+        number = analysis.number
+        result = values.to_python_number(number)
         if number.kind == "plain":
             plain_count += 1
-            result = _as_python_number(number.value)
             if str(result) == value:
                 return result
         else:
             formatted_count += 1
-            amount = number.value / 100 if number.kind == "percent" else number.value
-            result = _as_python_number(amount)
         if len(examples) < 5:
             examples.append(f"{value} -> {result}")
         return result
@@ -209,6 +239,8 @@ def _convert_numbers(log: FixLog, name: str, series: pd.Series, keep_as_text: bo
     result = series.map(convert)
     log.add("converted formatted numbers to numbers", formatted_count, column=name, examples=examples)
     log.add("converted numeric text to numbers", plain_count, column=name)
+    if ambiguous_count:
+        log.skipped.append(f"{ambiguous_count} ambiguous number(s) preserved in [{name}]")
     return result
 
 

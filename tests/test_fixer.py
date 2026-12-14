@@ -120,3 +120,42 @@ def test_one_zero_stay_numeric_when_column_is_not_boolean():
     frame = pd.DataFrame({"score": ["1", "0", "7", "3"]})
     _, _, log = _fix(frame)
     assert log.dataframe["score"].tolist() == [1, 0, 7, 3]
+
+
+def test_hyphen_dmy_column_with_mixed_formats_and_invalid_calendar_date():
+    frame = pd.DataFrame(
+        {"order_date": ["27-01-2021", "10-05-2022", "22/02/2021", "2021/02/09", "2021-01-14", "31-02-2024"]}
+    )
+    _, profile, log = _fix(frame)
+    codes = {i.code: i for i in profile.issues}
+    assert "date_formats" in codes and codes["date_formats"].fixable is True
+    assert "date_unparsed" in codes and codes["date_unparsed"].fixable is False
+    assert log.dataframe["order_date"].tolist() == [
+        "2021-01-27",
+        "2022-05-10",
+        "2021-02-22",
+        "2021-02-09",
+        "2021-01-14",
+        "31-02-2024",
+    ]
+
+
+def test_hyphen_mdy_column_is_not_misinterpreted_as_dmy():
+    frame = pd.DataFrame({"order_date": ["01-15-2024", "10-05-2022"]})
+    _, profile, log = _fix(frame)
+    assert all(i.code != "date_unparsed" for i in profile.issues)
+    assert log.dataframe["order_date"].tolist() == ["2024-01-15", "2022-10-05"]
+
+
+def test_ambiguous_and_conflicting_hyphen_dates_are_preserved_and_flagged():
+    amb = pd.DataFrame({"order_date": ["10-05-2022", "02-07-2021"]})
+    _, prof_amb, log_amb = _fix(amb)
+    assert any(i.code == "date_unparsed" and not i.fixable for i in prof_amb.issues)
+    assert all(i.code not in ("date_formats", "date_not_iso") for i in prof_amb.issues)
+    assert log_amb.dataframe["order_date"].tolist() == ["10-05-2022", "02-07-2021"]
+
+    conf = pd.DataFrame({"order_date": ["27-01-2021", "01-15-2024", "10-05-2022"]})
+    _, prof_conf, log_conf = _fix(conf)
+    assert any(i.code == "date_unparsed" and not i.fixable for i in prof_conf.issues)
+    assert all(i.code not in ("date_formats", "date_not_iso") for i in prof_conf.issues)
+    assert log_conf.dataframe["order_date"].tolist() == ["27-01-2021", "01-15-2024", "10-05-2022"]

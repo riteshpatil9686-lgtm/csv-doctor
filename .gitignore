@@ -20,6 +20,9 @@ examples/report.html
 *.clean.*
 report.html
 
+# Local large stress-test datasets
+test_data/
+
 # OS noise
 .DS_Store
 Thumbs.db
